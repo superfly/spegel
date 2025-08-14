@@ -124,6 +124,11 @@ func NewContainerd(ctx context.Context, sock, namespace string, opts ...Containe
 	return c, nil
 }
 
+// Client returns the connected containerd client.
+func (c *Containerd) Client() *client.Client {
+	return c.client
+}
+
 func (c *Containerd) Verify(ctx context.Context, registryConfigPath string) error {
 	err := verifyContainerd(ctx, c.client, c.features, registryConfigPath)
 	if err != nil {

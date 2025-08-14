@@ -29,12 +29,14 @@ const (
 )
 
 type RegistryConfig struct {
-	OCIClient      *oci.Client
-	Username       string
-	Password       string
-	Filters        []oci.Filter
-	ResolveTimeout time.Duration
-	ResolveRetries int
+	OCIClient         *oci.Client
+	UpstreamTransport http.RoundTripper
+	Username          string
+	Password          string
+	Filters           []oci.Filter
+	Push              PushConfig
+	ResolveTimeout    time.Duration
+	ResolveRetries    int
 }
 
 type RegistryOption = option.Option[RegistryConfig]
@@ -75,26 +77,45 @@ func WithBasicAuth(username, password string) RegistryOption {
 	}
 }
 
+func WithUpstreamTransport(transport http.RoundTripper) RegistryOption {
+	return func(cfg *RegistryConfig) error {
+		cfg.UpstreamTransport = transport
+		return nil
+	}
+}
+
+func WithPushConfig(pushConfig PushConfig) RegistryOption {
+	return func(cfg *RegistryConfig) error {
+		cfg.Push = pushConfig
+		return nil
+	}
+}
+
 type Statistics struct {
 	MirrorLastSuccess atomic.Int64
 }
 
 type Registry struct {
-	bufferPool     *sync.Pool
-	ociStore       oci.Store
-	ociClient      *oci.Client
-	router         routing.Router
-	username       string
-	password       string
-	filters        []oci.Filter
-	resolveTimeout time.Duration
-	resolveRetries int
-	stats          Statistics
+	bufferPool           *sync.Pool
+	ociStore             oci.Store
+	ociClient            *oci.Client
+	router               routing.Router
+	upstreamClient       *http.Client
+	activeManifestPushes map[string]chan struct{}
+	username             string
+	password             string
+	filters              []oci.Filter
+	push                 PushConfig
+	resolveTimeout       time.Duration
+	resolveRetries       int
+	stats                Statistics
+	manifestPushMu       sync.Mutex
 }
 
 func NewRegistry(ociStore oci.Store, router routing.Router, opts ...RegistryOption) (*Registry, error) {
 	cfg := RegistryConfig{
 		ResolveRetries: 3,
+		Push:           PushConfig{LeaseDuration: 10 * time.Minute},
 		ResolveTimeout: 20 * time.Millisecond,
 	}
 	err := option.Apply(&cfg, opts...)
@@ -109,6 +130,23 @@ func NewRegistry(ociStore oci.Store, router routing.Router, opts ...RegistryOpti
 		cfg.OCIClient = ociClient
 	}
 
+	if mode := upstreamPushMode(cfg.Push.UpstreamMode); mode != "" && mode != upstreamPushSync {
+		return nil, fmt.Errorf("invalid upstream push mode %q", cfg.Push.UpstreamMode)
+	}
+	if cfg.Push.SyncTimeout < 0 {
+		return nil, errors.New("upstream push sync timeout must be positive")
+	}
+	if cfg.Push.SyncTimeout == 0 {
+		cfg.Push.SyncTimeout = 590 * time.Second
+	}
+	if cfg.UpstreamTransport == nil {
+		transport := httpx.BaseTransport()
+		transport.MaxIdleConns = 100
+		transport.MaxConnsPerHost = 100
+		transport.MaxIdleConnsPerHost = 100
+		cfg.UpstreamTransport = transport
+	}
+
 	bufferPool := &sync.Pool{
 		New: func() any {
 			buf := make([]byte, 32*1024)
@@ -117,16 +155,19 @@ func NewRegistry(ociStore oci.Store, router routing.Router, opts ...RegistryOpti
 	}
 
 	r := &Registry{
-		ociStore:       ociStore,
-		router:         router,
-		ociClient:      cfg.OCIClient,
-		resolveRetries: cfg.ResolveRetries,
-		filters:        cfg.Filters,
-		resolveTimeout: cfg.ResolveTimeout,
-		username:       cfg.Username,
-		password:       cfg.Password,
-		bufferPool:     bufferPool,
-		stats:          Statistics{},
+		upstreamClient:       &http.Client{Transport: cfg.UpstreamTransport},
+		activeManifestPushes: make(map[string]chan struct{}),
+		push:                 cfg.Push,
+		ociStore:             ociStore,
+		router:               router,
+		ociClient:            cfg.OCIClient,
+		resolveRetries:       cfg.ResolveRetries,
+		filters:              cfg.Filters,
+		resolveTimeout:       cfg.ResolveTimeout,
+		username:             cfg.Username,
+		password:             cfg.Password,
+		bufferPool:           bufferPool,
+		stats:                Statistics{},
 	}
 	return r, nil
 }
@@ -137,6 +178,12 @@ func (r *Registry) Handler(log logr.Logger) *httpx.ServeMux {
 	m.Handle("GET /livez", r.livenessHandler)
 	m.Handle("GET /v2/", r.registryHandler)
 	m.Handle("HEAD /v2/", r.registryHandler)
+	if r.push.Enabled {
+		m.Handle("PUT /v2/", r.pushHandler)
+		m.Handle("POST /v2/", r.pushHandler)
+		m.Handle("PATCH /v2/", r.pushHandler)
+		m.Handle("DELETE /v2/", r.pushHandler)
+	}
 	return m
 }
 
@@ -195,9 +242,27 @@ func (r *Registry) registryHandler(rw httpx.ResponseWriter, req *http.Request) {
 		rw.SetAttrs(RegistryAttrKey, dist.Registry)
 	}
 
+	if dist.Kind == oci.DistributionKindUpload && req.Method == http.MethodGet && r.push.Enabled && dist.Session != "" {
+		r.pushHandler(rw, req)
+		return
+	}
+
 	if oci.MatchesFilter(dist.Reference, r.filters) {
 		rw.WriteError(http.StatusNotFound, fmt.Errorf("request %s is filtered out by registry filters", dist.String()))
 		return
+	}
+
+	if req.Method == http.MethodHead && dist.Digest != "" && (dist.Kind == oci.DistributionKindBlob || dist.Kind == oci.DistributionKindManifest) && req.Header.Get(HeaderSpegelPreferUpstream) == "true" && isLocalRequest(req) {
+		operation := "blob_head"
+		if dist.Kind == oci.DistributionKindManifest {
+			operation = "manifest_head"
+		}
+		req, done := r.pushRequest(rw, req, operation)
+		defer done()
+		if r.push.mode() == upstreamPushSync {
+			r.handleUpstreamHead(rw, req, dist, operation)
+			return
+		}
 	}
 
 	// Request with mirror header are proxied.

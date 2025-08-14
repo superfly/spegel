@@ -19,6 +19,7 @@ var (
 	tagRegex            = regexp.MustCompile(`^` + tagRegexStr + `$`)
 	manifestRegexTag    = regexp.MustCompile(`/v2/` + repoRegexStr + `/manifests/` + tagRegexStr + `$`)
 	manifestRegexDigest = regexp.MustCompile(`/v2/` + repoRegexStr + `/manifests/(.*)`)
+	blobsUploadsRegex   = regexp.MustCompile(`^/v2/` + repoRegexStr + `/blobs/uploads/([^/]*)$`)
 	blobsRegexDigest    = regexp.MustCompile(`/v2/` + repoRegexStr + `/blobs/(.*)`)
 )
 
@@ -28,12 +29,14 @@ type DistributionKind string
 const (
 	DistributionKindManifest = "manifests"
 	DistributionKindBlob     = "blobs"
+	DistributionKindUpload   = "uploads"
 )
 
 // DistributionPath contains the individual parameters from a OCI distribution spec request.
 type DistributionPath struct {
 	Reference
-	Kind DistributionKind
+	Kind    DistributionKind
+	Session string
 }
 
 func NewDistributionPath(ref Reference, kind DistributionKind) (DistributionPath, error) {
@@ -109,6 +112,18 @@ func ParseDistributionPath(u *url.URL) (DistributionPath, error) {
 		}
 		return dist, nil
 	}
+	comps = blobsUploadsRegex.FindStringSubmatch(u.Path)
+	if len(comps) == 3 {
+		return DistributionPath{
+			Reference: Reference{
+				Registry:   registry,
+				Repository: comps[1],
+				Digest:     digest.Digest(u.Query().Get("digest")),
+			},
+			Kind:    DistributionKindUpload,
+			Session: comps[2],
+		}, nil
+	}
 	comps = blobsRegexDigest.FindStringSubmatch(u.Path)
 	if len(comps) == 3 {
 		dgst, err := digest.Parse(comps[2])
@@ -134,6 +149,7 @@ var _ httpx.ResponseError = &DistributionError{}
 type DistributionErrorCode string
 
 const (
+	ErrCodeUnknown             DistributionErrorCode = "UNKNOWN"
 	ErrCodeBlobUnknown         DistributionErrorCode = "BLOB_UNKNOWN"
 	ErrCodeBlobUploadInvalid   DistributionErrorCode = "BLOB_UPLOAD_INVALID"
 	ErrCodeBlobUploadUnknown   DistributionErrorCode = "BLOB_UPLOAD_UNKNOWN"
