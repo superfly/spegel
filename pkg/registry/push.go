@@ -488,6 +488,9 @@ func (r *Registry) handleManifestPut(rw httpx.ResponseWriter, req *http.Request,
 
 	ref := dist.Reference.String()
 	image := images.Image{Name: ref, Target: desc}
+	if dist.Tag != "" {
+		image.Labels = map[string]string{oci.LabelPushedImage: "true"}
+	}
 	if r.push.mode() == upstreamPushSync {
 		release, err := r.lockManifestPush(ctx, ref)
 		if err != nil {

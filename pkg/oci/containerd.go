@@ -46,6 +46,9 @@ const (
 	listImageFilter = `name~="^.+/"`
 )
 
+// LabelPushedImage identifies images committed directly to containerd by Spegel.
+const LabelPushedImage = "spegel.org/pushed-image"
+
 type Feature uint32
 
 const (
@@ -277,11 +280,11 @@ func (c *Containerd) Subscribe(ctx context.Context) (<-chan OCIEvent, error) {
 
 	eventCh := make(chan OCIEvent)
 	subCtx, subCancel := context.WithCancel(ctx)
-	eventFilters := []string{`topic~="/images/create|/images/delete",event.name~="^.+/"`, `topic~="/content/create"`}
+	eventFilters := []string{`topic~="/images/create|/images/update|/images/delete",event.name~="^.+/"`, `topic~="/content/create"`}
 	envelopeCh, cErrCh := c.client.EventService().Subscribe(subCtx, eventFilters...)
 
 	// Populate the content index.
-	contentIdx := map[digest.Digest][]Reference{}
+	contentIdx := map[string][]Reference{}
 	cImgs, err := c.client.ImageService().List(ctx, listImageFilter)
 	if err != nil {
 		subCancel()
@@ -293,29 +296,16 @@ func (c *Containerd) Subscribe(ctx context.Context) (<-chan OCIEvent, error) {
 			log.Error(err, "skipping image that cannot be parsed", "image", img.String())
 			continue
 		}
-		refs := []Reference{}
-		handler := images.HandlerFunc(func(ctx context.Context, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
-			children, err := images.ChildrenHandler(c.client.ContentStore()).Handle(ctx, desc)
-			if errors.Is(err, errdefs.ErrNotFound) {
-				return nil, nil
-			}
-			if err != nil {
-				return nil, err
-			}
-			ref := Reference{
-				Registry:   img.Registry,
-				Repository: img.Repository,
-				Digest:     desc.Digest,
-			}
-			refs = append(refs, ref)
-			return children, nil
-		})
-		err = images.Walk(ctx, handler, cImg.Target)
+		refs, err := c.imageContentReferences(ctx, img, cImg.Target)
 		if err != nil {
 			log.Error(err, "skipping image that cannot be walked", "image", img.String())
 			continue
 		}
-		contentIdx[cImg.Target.Digest] = refs
+		if cImg.Labels[LabelPushedImage] == "true" && !c.features.Has(FeatureContentEvent) {
+			contentIdx[cImg.Name] = refs
+		} else {
+			contentIdx[cImg.Target.Digest.String()] = refs
+		}
 	}
 
 	go func() {
@@ -349,7 +339,7 @@ func (c *Containerd) Subscribe(ctx context.Context) (<-chan OCIEvent, error) {
 	return eventCh, nil
 }
 
-func (c *Containerd) handleEvent(ctx context.Context, envelope events.Envelope, contentIdx map[digest.Digest][]Reference) ([]OCIEvent, error) {
+func (c *Containerd) handleEvent(ctx context.Context, envelope events.Envelope, contentIdx map[string][]Reference) ([]OCIEvent, error) {
 	if envelope.Event == nil {
 		return nil, errors.New("envelope event cannot be nil")
 	}
@@ -389,42 +379,68 @@ func (c *Containerd) handleEvent(ctx context.Context, envelope events.Envelope, 
 		if err != nil {
 			return nil, err
 		}
-		// Just advertise the image if it is a tag reference.
+		events := []OCIEvent{}
 		if img.Digest == "" {
-			return []OCIEvent{{Type: CreateEvent, Reference: img.Reference}}, nil
+			events = append(events, OCIEvent{Type: CreateEvent, Reference: img.Reference})
+			// On older containerd versions a Spegel push creates only the tag
+			// record. CRI pulls also create the digest record handled below.
+			if e.GetLabels()[LabelPushedImage] != "true" || c.features.Has(FeatureContentEvent) {
+				return events, nil
+			}
 		}
 		// Walk the image to index its content.
 		cImg, err := c.client.ImageService().Get(ctx, img.String())
 		if err != nil {
 			return nil, err
 		}
-		refs := []Reference{}
-		events := []OCIEvent{}
-		handler := images.HandlerFunc(func(ctx context.Context, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
-			children, err := images.ChildrenHandler(c.client.ContentStore()).Handle(ctx, desc)
-			if errors.Is(err, errdefs.ErrNotFound) {
-				return nil, nil
-			}
-			if err != nil {
-				return nil, err
-			}
-			ref := Reference{
-				Registry:   img.Registry,
-				Repository: img.Repository,
-				Digest:     desc.Digest,
-			}
-			refs = append(refs, ref)
-			events = append(events, OCIEvent{Type: CreateEvent, Reference: ref})
-			return children, nil
-		})
-		err = images.Walk(ctx, handler, cImg.Target)
+		refs, err := c.imageContentReferences(ctx, img, cImg.Target)
 		if err != nil {
 			return nil, err
 		}
-		contentIdx[img.Digest] = refs
+		key := img.Digest.String()
+		if key == "" {
+			key = e.GetName()
+		}
+		contentIdx[key] = refs
 		// No need to advertise content if we receive content events.
 		if c.features.Has(FeatureContentEvent) {
 			return nil, nil
+		}
+		for _, ref := range refs {
+			events = append(events, OCIEvent{Type: CreateEvent, Reference: ref})
+		}
+		return events, nil
+	case *eventtypes.ImageUpdate:
+		if c.features.Has(FeatureContentEvent) || e.GetLabels()[LabelPushedImage] != "true" {
+			return nil, nil
+		}
+		img, err := ParseImage(e.GetName(), AllowTagOnly())
+		if err != nil {
+			return nil, err
+		}
+		if img.Digest != "" {
+			return nil, nil
+		}
+		cImg, err := c.client.ImageService().Get(ctx, img.String())
+		if err != nil {
+			return nil, err
+		}
+		refs, err := c.imageContentReferences(ctx, img, cImg.Target)
+		if err != nil {
+			return nil, err
+		}
+		previous := make(map[digest.Digest]struct{}, len(contentIdx[e.GetName()]))
+		for _, ref := range contentIdx[e.GetName()] {
+			previous[ref.Digest] = struct{}{}
+		}
+		contentIdx[e.GetName()] = refs
+		events := []OCIEvent{}
+		for _, ref := range refs {
+			if _, ok := previous[ref.Digest]; ok {
+				continue
+			}
+			events = append(events, OCIEvent{Type: CreateEvent, Reference: ref})
+			previous[ref.Digest] = struct{}{}
 		}
 		return events, nil
 	case *eventtypes.ImageDelete:
@@ -432,17 +448,26 @@ func (c *Containerd) handleEvent(ctx context.Context, envelope events.Envelope, 
 		if err != nil {
 			return nil, err
 		}
-		// Just advertise the image if it is a tag reference.
-		if img.Digest == "" {
-			return []OCIEvent{{Type: DeleteEvent, Reference: img.Reference}}, nil
+		events := []OCIEvent{}
+		key := img.Digest.String()
+		if key == "" {
+			events = append(events, OCIEvent{Type: DeleteEvent, Reference: img.Reference})
+			key = e.GetName()
+			if len(contentIdx[key]) == 0 {
+				return events, nil
+			}
 		}
 		// Advertise deletion of images content if it no longer exists.
-		refs, ok := contentIdx[img.Digest]
+		refs, ok := contentIdx[key]
 		if !ok {
 			logr.FromContextOrDiscard(ctx).Info("delete event with missing content index entry")
 			return []OCIEvent{{Type: DeleteEvent, Reference: img.Reference}}, nil
 		}
-		delete(contentIdx, img.Digest)
+		delete(contentIdx, key)
+		manifestDigest := img.Digest
+		if manifestDigest == "" {
+			manifestDigest = refs[0].Digest
+		}
 		// Delete events are sent before garbage collection is run.
 		retryOpts := []retry.Option{
 			retry.Context(ctx),
@@ -450,20 +475,22 @@ func (c *Containerd) handleEvent(ctx context.Context, envelope events.Envelope, 
 			retry.MaxDelay(100 * time.Millisecond),
 		}
 		err = retry.Do(func() error {
-			_, err := c.client.ContentStore().Info(ctx, img.Digest)
+			_, err := c.client.ContentStore().Info(ctx, manifestDigest)
 			if errors.Is(err, errdefs.ErrNotFound) {
 				return nil
 			}
 			if err != nil {
 				return retry.Unrecoverable(err)
 			}
-			return fmt.Errorf("manifest with digest %s still exists", img.Digest.String())
+			return fmt.Errorf("manifest with digest %s still exists", manifestDigest)
 		}, retryOpts...)
 		if err != nil {
+			if len(events) > 0 {
+				return events, nil
+			}
 			return nil, fmt.Errorf("image manifest has not been deleted: %w", err)
 		}
 		// Create delete events for contents that has been removed.
-		events := []OCIEvent{}
 		for _, ref := range refs {
 			_, err := c.client.ContentStore().Info(ctx, ref.Digest)
 			if err == nil {
@@ -478,6 +505,30 @@ func (c *Containerd) handleEvent(ctx context.Context, envelope events.Envelope, 
 	default:
 		return nil, errors.New("unsupported event type")
 	}
+}
+
+func (c *Containerd) imageContentReferences(ctx context.Context, img Image, target ocispec.Descriptor) ([]Reference, error) {
+	refs := []Reference{}
+	handler := images.HandlerFunc(func(ctx context.Context, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+		children, err := images.ChildrenHandler(c.client.ContentStore()).Handle(ctx, desc)
+		if errors.Is(err, errdefs.ErrNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		refs = append(refs, Reference{
+			Registry:   img.Registry,
+			Repository: img.Repository,
+			Digest:     desc.Digest,
+		})
+		return children, nil
+	})
+	err := images.Walk(ctx, handler, target)
+	if err != nil {
+		return nil, err
+	}
+	return refs, nil
 }
 
 func containerdFeatures(ctx context.Context, client *client.Client) (Feature, error) {

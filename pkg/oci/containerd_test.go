@@ -1,6 +1,8 @@
 package oci
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	iofs "io/fs"
 	"maps"
@@ -9,8 +11,16 @@ import (
 	"path/filepath"
 	"testing"
 
+	eventtypes "github.com/containerd/containerd/api/events"
+	"github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/content"
+	"github.com/containerd/containerd/v2/core/events"
+	"github.com/containerd/containerd/v2/core/images"
+	"github.com/containerd/containerd/v2/plugins/content/local"
+	"github.com/containerd/typeurl/v2"
 	"github.com/go-logr/logr"
 	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
@@ -718,4 +728,58 @@ func TestCleanupMirrorConfiguration(t *testing.T) {
 		require.Len(t, files, 1)
 		require.Equal(t, "data.txt", files[0].Name())
 	}
+}
+
+type eventTestImageStore struct {
+	images.Store
+	image images.Image
+}
+
+func (s eventTestImageStore) Get(_ context.Context, _ string) (images.Image, error) {
+	return s.image, nil
+}
+
+func TestPushedImageUpdate(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	cs, err := local.NewStore(t.TempDir())
+	require.NoError(t, err)
+	manifest := []byte(`{"schemaVersion":2,"manifests":[]}`)
+	target := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageIndex,
+		Digest:    digest.FromBytes(manifest),
+		Size:      int64(len(manifest)),
+	}
+	require.NoError(t, content.WriteBlob(ctx, cs, "manifest", bytes.NewReader(manifest), target))
+
+	const name = "registry.fly.io/example:stable"
+	image := images.Image{Name: name, Target: target, Labels: map[string]string{LabelPushedImage: "true"}}
+	cdc, err := client.New("", client.WithServices(client.WithImageStore(eventTestImageStore{image: image}), client.WithContentStore(cs)))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cdc.Close()) })
+
+	c := &Containerd{client: cdc}
+	oldRef := Reference{Registry: "registry.fly.io", Repository: "example", Digest: digest.FromString("old index")}
+	newRef := Reference{Registry: "registry.fly.io", Repository: "example", Digest: target.Digest}
+	contentIdx := map[string][]Reference{name: {oldRef}}
+	update, err := typeurl.MarshalAny(&eventtypes.ImageUpdate{Name: name, Labels: image.Labels})
+	require.NoError(t, err)
+	envelope := events.Envelope{Topic: "/images/update", Event: update}
+
+	got, err := c.handleEvent(ctx, envelope, contentIdx)
+	require.NoError(t, err)
+	require.Equal(t, []OCIEvent{{Type: CreateEvent, Reference: newRef}}, got)
+	require.Equal(t, []Reference{newRef}, contentIdx[name])
+
+	got, err = c.handleEvent(ctx, envelope, contentIdx)
+	require.NoError(t, err)
+	require.Empty(t, got)
+
+	c.features = FeatureContentEvent
+	contentIdx[name] = []Reference{oldRef}
+	got, err = c.handleEvent(ctx, envelope, contentIdx)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.Equal(t, []Reference{oldRef}, contentIdx[name])
 }
