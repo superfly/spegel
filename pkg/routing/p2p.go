@@ -29,6 +29,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/core/sec"
 	ma "github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
@@ -46,6 +47,7 @@ const (
 )
 
 type P2PRouterConfig struct {
+	ClusterID    string
 	DataDir      string
 	Libp2pOpts   []libp2p.Option
 	AdvertiseTTL time.Duration
@@ -56,6 +58,13 @@ type P2PRouterOption = option.Option[P2PRouterConfig]
 func WithLibP2POptions(opts ...libp2p.Option) P2PRouterOption {
 	return func(cfg *P2PRouterConfig) error {
 		cfg.Libp2pOpts = opts
+		return nil
+	}
+}
+
+func WithClusterID(id string) P2PRouterOption {
+	return func(cfg *P2PRouterConfig) error {
+		cfg.ClusterID = id
 		return nil
 	}
 }
@@ -128,9 +137,16 @@ func NewP2PRouter(ctx context.Context, addr string, bs Bootstrapper, registryPor
 	}
 	ip6Addrs, ip4Addrs := filterAndSplitAddrs(host.Addrs())
 
+	protocolPrefix := "/spegel"
+	if cfg.ClusterID != "" {
+		protocolPrefix += "/" + cfg.ClusterID
+	}
+	logr.FromContextOrDiscard(ctx).Info("creating P2P router", "protocol_prefix", protocolPrefix)
+
 	dhtOpts := []dht.Option{
 		dht.Mode(dht.ModeServer),
-		dht.ProtocolPrefix("/spegel"),
+		dht.ProtocolPrefix(protocol.ID(protocolPrefix)),
+		dht.DisableValues(),
 		dht.MaxRecordAge(cfg.AdvertiseTTL + maxReprovideDelay),
 	}
 	kdht, err := dht.New(ctx, host, dhtOpts...)
