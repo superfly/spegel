@@ -147,6 +147,7 @@ func NewP2PRouter(ctx context.Context, addr string, bs Bootstrapper, registryPor
 		dht.Mode(dht.ModeServer),
 		dht.ProtocolPrefix(protocol.ID(protocolPrefix)),
 		dht.DisableValues(),
+		dht.Datastore(newOrderedDatastore()),
 		dht.MaxRecordAge(cfg.AdvertiseTTL + maxReprovideDelay),
 	}
 	kdht, err := dht.New(ctx, host, dhtOpts...)
