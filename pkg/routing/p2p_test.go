@@ -163,6 +163,44 @@ func TestP2PRouter(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestP2PRouterDialsFromEphemeralPort(t *testing.T) {
+	t.Parallel()
+
+	bs := NewStaticBootstrapper(nil)
+	a, err := NewP2PRouter(t.Context(), "localhost:0", bs, "9090")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, a.prov.Close())
+		assert.NoError(t, a.kdht.Close())
+		assert.NoError(t, a.host.Close())
+	})
+	b, err := NewP2PRouter(t.Context(), "localhost:0", bs, "9090")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, b.prov.Close())
+		assert.NoError(t, b.kdht.Close())
+		assert.NoError(t, b.host.Close())
+	})
+
+	err = a.host.Connect(t.Context(), *host.InfoFromHost(b.host))
+	require.NoError(t, err)
+	conns := a.host.Network().ConnsToPeer(b.host.ID())
+	require.NotEmpty(t, conns)
+
+	listenPorts := map[string]bool{}
+	for _, addr := range a.host.Network().ListenAddresses() {
+		// Skip listeners without a TCP port, such as the circuit relay.
+		if port, err := addr.ValueForProtocol(ma.P_TCP); err == nil {
+			listenPorts[port] = true
+		}
+	}
+	for _, conn := range conns {
+		port, err := conn.LocalMultiaddr().ValueForProtocol(ma.P_TCP)
+		require.NoError(t, err)
+		require.False(t, listenPorts[port], "outbound connection uses listen port %s", port)
+	}
+}
+
 func TestListenMultiaddrs(t *testing.T) {
 	t.Parallel()
 
