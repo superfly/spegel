@@ -229,6 +229,19 @@ func TestSlowWriterOpen(t *testing.T) {
 	}
 }
 
+type uploadResponseRecorder struct {
+	*httptest.ResponseRecorder
+	body            *bytes.Reader
+	unreadAtCreated int
+}
+
+func (r *uploadResponseRecorder) WriteHeader(code int) {
+	if code == http.StatusCreated {
+		r.unreadAtCreated = r.body.Len()
+	}
+	r.ResponseRecorder.WriteHeader(code)
+}
+
 func TestSyncPushCommits(t *testing.T) {
 	t.Parallel()
 
@@ -357,10 +370,10 @@ func TestSyncPushCommits(t *testing.T) {
 	// carry the final chunk and must consume it before acknowledging success.
 	finalChunk := bytes.NewReader(other)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, commitURL.String(), finalChunk)
-	resp = httptest.NewRecorder()
-	handler.ServeHTTP(resp, req)
-	require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
-	require.Zero(t, finalChunk.Len())
+	ack := &uploadResponseRecorder{ResponseRecorder: httptest.NewRecorder(), body: finalChunk, unreadAtCreated: -1}
+	handler.ServeHTTP(ack, req)
+	require.Equal(t, http.StatusCreated, ack.Code, ack.Body.String())
+	require.Zero(t, ack.unreadAtCreated, "bytes unread when Spegel wrote 201")
 	require.Equal(t, int32(3), blobUploads.Load())
 
 	manifestDigest := digest.FromBytes(manifest).String()
