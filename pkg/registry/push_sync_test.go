@@ -353,8 +353,14 @@ func TestSyncPushCommits(t *testing.T) {
 	require.Empty(t, imageStore.created)
 
 	failCommit.Store(false)
-	resp = send(http.MethodPut, commitURL.String(), "", nil)
+	// The previous attempt committed the blob locally. The retry can still
+	// carry the final chunk and must consume it before acknowledging success.
+	finalChunk := bytes.NewReader(other)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, commitURL.String(), finalChunk)
+	resp = httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
 	require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
+	require.Zero(t, finalChunk.Len())
 	require.Equal(t, int32(3), blobUploads.Load())
 
 	manifestDigest := digest.FromBytes(manifest).String()

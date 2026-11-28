@@ -381,6 +381,12 @@ func (r *Registry) handleBlobUploadCommit(rw httpx.ResponseWriter, req *http.Req
 		// containerd has attached the existing blob to our session lease, so keep
 		// the lease alive.
 		keepLease = true
+		// The client may still be streaming its final chunk. Acknowledge it
+		// only after consuming the body, even when the blob is already local.
+		if _, err := io.Copy(io.Discard, req.Body); err != nil {
+			r.writePushError(rw, err)
+			return
+		}
 		r.finishBlobUpload(rw, req, dist, cs, false)
 		return
 	}
