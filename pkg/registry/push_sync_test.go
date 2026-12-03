@@ -49,7 +49,7 @@ func TestSyncDigestHead(t *testing.T) {
 	dgst := digest.FromBytes(data)
 	for _, tc := range []struct {
 		name, mode, endpoint, method, reference string
-		marked, local, localOnly                bool
+		marked, local, localOnly, cancelRequest bool
 		upstreamStatus, status                  int
 	}{
 		{name: "direct pull", mode: "sync", local: true, status: http.StatusOK},
@@ -62,7 +62,8 @@ func TestSyncDigestHead(t *testing.T) {
 		{name: "manifest exists only locally", endpoint: "manifests", mode: "sync", marked: true, local: true, upstreamStatus: http.StatusNotFound, status: http.StatusNotFound},
 		{name: "exists only locally", mode: "sync", marked: true, local: true, upstreamStatus: http.StatusNotFound, status: http.StatusNotFound},
 		{name: "upstream fails", mode: "sync", marked: true, local: true, upstreamStatus: http.StatusServiceUnavailable, status: http.StatusBadGateway},
-		{name: "upstream times out", mode: "sync", marked: true, local: true, upstreamStatus: http.StatusGatewayTimeout, status: http.StatusGatewayTimeout},
+		{name: "Spegel deadline expires", mode: "sync", marked: true, local: true, upstreamStatus: http.StatusGatewayTimeout, status: http.StatusGatewayTimeout},
+		{name: "client cancels", mode: "sync", marked: true, local: true, upstreamStatus: http.StatusServiceUnavailable, status: statusClientClosedRequest, cancelRequest: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -90,6 +91,8 @@ func TestSyncDigestHead(t *testing.T) {
 			}
 			path := "/v2/example/" + endpoint + "/" + reference
 			upstreamCalls := 0
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				upstreamCalls++
 				assert.Equal(t, "registry.fly.io", req.URL.Host)
@@ -98,6 +101,10 @@ func TestSyncDigestHead(t *testing.T) {
 				assert.Equal(t, "configured", req.Header.Get("Authorization"))
 				assert.Empty(t, req.Header.Get(HeaderSpegelPreferUpstream))
 				assert.Equal(t, ocispec.MediaTypeImageIndex, req.Header.Get("Accept"))
+				if tc.cancelRequest {
+					cancel()
+					return nil, io.ErrUnexpectedEOF
+				}
 				if tc.upstreamStatus == http.StatusGatewayTimeout {
 					<-req.Context().Done()
 					return nil, req.Context().Err()
@@ -112,7 +119,7 @@ func TestSyncDigestHead(t *testing.T) {
 				UpstreamHeaders: map[string]string{"authorization": "configured"},
 			}))
 			require.NoError(t, err)
-			req := httptest.NewRequestWithContext(t.Context(), method, path+"?ns=registry.fly.io", nil)
+			req := httptest.NewRequestWithContext(ctx, method, path+"?ns=registry.fly.io", nil)
 			req.Header.Set("Accept", ocispec.MediaTypeImageIndex)
 			if tc.marked {
 				req.Header.Set(HeaderSpegelPreferUpstream, "true")
@@ -334,8 +341,16 @@ func TestSyncPushCommits(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
+	canceledBlob := []byte("client cancels during upstream push")
+	canceledDigest := digest.FromBytes(canceledBlob)
+	canceledCtx, cancelPush := context.WithCancel(t.Context())
+	defer cancelPush()
 	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		assert.Equal(t, "registry.fly.io", req.URL.Host)
+		if req.Method == http.MethodHead && req.URL.Path == "/v2/example/blobs/"+canceledDigest.String() {
+			cancelPush()
+			return nil, req.Context().Err()
+		}
 		req = req.Clone(req.Context())
 		req.URL.Host = upstream.Listener.Addr().String()
 		return upstream.Client().Transport.RoundTrip(req)
@@ -471,4 +486,9 @@ func TestSyncPushCommits(t *testing.T) {
 	require.Equal(t, http.StatusCreated, ack.Code, ack.Body.String())
 	require.Zero(t, ack.unreadAtCreated, "shared blob bytes unread when Spegel wrote 201")
 	require.Equal(t, int32(4), blobUploads.Load())
+
+	resp = sendWithContext(canceledCtx, http.MethodPost, "/v2/example/blobs/uploads/?ns=registry.fly.io&digest="+canceledDigest.String(), "", canceledBlob)
+	require.Equal(t, statusClientClosedRequest, resp.Code, resp.Body.String())
+	_, advertised := router.Get(canceledDigest.String())
+	require.True(t, advertised)
 }

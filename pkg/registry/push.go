@@ -233,7 +233,7 @@ func (r *Registry) handleBlobUploadMonolithic(rw httpx.ResponseWriter, req *http
 	session := uuid.NewString()
 	ctx, err := r.createSessionLease(req.Context(), session, dist)
 	if err != nil {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 	success := false
@@ -245,18 +245,18 @@ func (r *Registry) handleBlobUploadMonolithic(rw httpx.ResponseWriter, req *http
 
 	w, err := cs.Writer(ctx, content.WithRef(uploadRef(session)))
 	if err != nil {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 	defer w.Close()
 
 	n, err := io.Copy(w, req.Body)
 	if err != nil {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 	if err = w.Commit(ctx, n, dist.Digest, withSource(dist)); err != nil && !errdefs.IsAlreadyExists(err) {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 	success = true
@@ -290,7 +290,7 @@ func (r *Registry) handleBlobUploadChunk(rw httpx.ResponseWriter, req *http.Requ
 		return
 	}
 	if err != nil {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 	defer w.Close()
@@ -365,7 +365,7 @@ func (r *Registry) handleBlobUploadCommit(rw httpx.ResponseWriter, req *http.Req
 		// This request did not acquire the writer. Keep the session lease
 		// in case a concurrent request is still using it.
 		keepLease = true
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 	if errdefs.IsAlreadyExists(err) {
@@ -376,7 +376,7 @@ func (r *Registry) handleBlobUploadCommit(rw httpx.ResponseWriter, req *http.Req
 		// The client may still be streaming its final chunk. Acknowledge it
 		// only after consuming the body, even when the blob is already local.
 		if _, err := io.Copy(io.Discard, req.Body); err != nil {
-			r.writePushError(rw, err)
+			r.writePushError(req.Context(), rw, err)
 			return
 		}
 		r.finishBlobUpload(rw, req, dist, cs, false)
@@ -387,14 +387,14 @@ func (r *Registry) handleBlobUploadCommit(rw httpx.ResponseWriter, req *http.Req
 		return
 	}
 	if err != nil {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 	defer w.Close()
 
 	status, err := w.Status()
 	if err != nil {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 	size := status.Offset
@@ -408,12 +408,12 @@ func (r *Registry) handleBlobUploadCommit(rw httpx.ResponseWriter, req *http.Req
 		size += written
 	}
 	if err != nil {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 
 	if err = w.Commit(ctx, size, dist.Digest, withSource(dist)); err != nil && !errdefs.IsAlreadyExists(err) {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 	keepLease = true
@@ -452,7 +452,7 @@ func (r *Registry) handleManifestPut(rw httpx.ResponseWriter, req *http.Request,
 
 	body, err := io.ReadAll(req.Body)
 	if err != nil {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 	mediaType := req.Header.Get(httpx.HeaderContentType)
@@ -476,13 +476,13 @@ func (r *Registry) handleManifestPut(rw httpx.ResponseWriter, req *http.Request,
 
 	ctx, err := r.withLease(req.Context())
 	if err != nil {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 
 	cs := client.ContentStore()
 	if err := writeManifestBlob(ctx, cs, dist, body, desc); err != nil {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 
@@ -494,12 +494,12 @@ func (r *Registry) handleManifestPut(rw httpx.ResponseWriter, req *http.Request,
 	if r.push.mode() == upstreamPushSync {
 		release, err := r.lockManifestPush(ctx, ref)
 		if err != nil {
-			r.writeUpstreamError(rw, err)
+			r.writeUpstreamError(req.Context(), rw, err)
 			return
 		}
 		defer release()
 		if err := r.pushDescriptor(ctx, req, ref, desc, cs, "manifest_put"); err != nil {
-			r.writeUpstreamError(rw, err)
+			r.writeUpstreamError(req.Context(), rw, err)
 			return
 		}
 	}
@@ -510,7 +510,7 @@ func (r *Registry) handleManifestPut(rw httpx.ResponseWriter, req *http.Request,
 		_, err = imageService.Update(ctx, image)
 	}
 	if err != nil {
-		r.writePushError(rw, err)
+		r.writePushError(req.Context(), rw, err)
 		return
 	}
 

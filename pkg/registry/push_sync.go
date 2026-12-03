@@ -64,12 +64,13 @@ func (r *Registry) observePushRequest(rw httpx.ResponseWriter, operation string,
 	metrics.PushRequestDuration.WithLabelValues(string(r.push.mode()), operation, strconv.Itoa(rw.Status())).Observe(time.Since(start).Seconds())
 }
 
-func (r *Registry) observeUpstreamWait(operation string, start time.Time, err error) {
+func (r *Registry) observeUpstreamWait(ctx context.Context, operation string, start time.Time, err error) {
 	result := "success"
+	interruption := pushInterruption(ctx, err)
 	switch {
-	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded):
+	case interruption == context.DeadlineExceeded:
 		result = "timeout"
-	case errors.Is(err, context.Canceled):
+	case interruption == context.Canceled:
 		result = "canceled"
 	case errdefs.IsNotFound(err) && (operation == "blob_head" || operation == "manifest_head"):
 		result = "missing"
@@ -90,22 +91,44 @@ func (r *Registry) syncUpstreamHeaders(req *http.Request) http.Header {
 	return headers
 }
 
-func (r *Registry) writePushError(rw httpx.ResponseWriter, err error) {
-	if errors.Is(err, errWriterRetriesExhausted) {
-		rw.WriteError(http.StatusServiceUnavailable, oci.NewDistributionError(oci.ErrCodeUnknown, err.Error(), nil))
+const statusClientClosedRequest = 499
+
+// The request context distinguishes a client disconnect from a cancellation
+// reported by upstream while the client is still waiting.
+func pushInterruption(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if interruption := ctx.Err(); interruption != nil {
+		return interruption
+	}
+	// A body read can hit the socket deadline before the context timer fires.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) && errors.Is(err, os.ErrDeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (r *Registry) writePushError(ctx context.Context, rw httpx.ResponseWriter, err error) {
+	if r.push.mode() == upstreamPushSync && pushInterruption(ctx, err) != nil {
+		r.writeUpstreamError(ctx, rw, err)
 		return
 	}
-	if r.push.mode() == upstreamPushSync && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)) {
-		r.writeUpstreamError(rw, err)
+	if errors.Is(err, errWriterRetriesExhausted) {
+		rw.WriteError(http.StatusServiceUnavailable, oci.NewDistributionError(oci.ErrCodeUnknown, err.Error(), nil))
 		return
 	}
 	rw.WriteError(http.StatusInternalServerError, err)
 }
 
-func (r *Registry) writeUpstreamError(rw httpx.ResponseWriter, err error) {
+func (r *Registry) writeUpstreamError(ctx context.Context, rw httpx.ResponseWriter, err error) {
 	status := http.StatusBadGateway
 	message := "upstream registry operation failed"
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+	switch pushInterruption(ctx, err) {
+	case context.Canceled:
+		status = statusClientClosedRequest
+		message = "client canceled push request"
+	case context.DeadlineExceeded:
 		status = http.StatusGatewayTimeout
 		message = "upstream registry operation timed out"
 	}
@@ -161,15 +184,15 @@ func (r *Registry) handleUpstreamHead(rw httpx.ResponseWriter, req *http.Request
 	start := time.Now()
 	resp, err := r.upstreamHead(req, dist)
 	if err != nil {
-		r.observeUpstreamWait(operation, start, err)
-		r.writeUpstreamError(rw, err)
+		r.observeUpstreamWait(req.Context(), operation, start, err)
+		r.writeUpstreamError(req.Context(), rw, err)
 		return
 	}
 	defer resp.Body.Close()
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		r.observeUpstreamWait(operation, start, nil)
+		r.observeUpstreamWait(req.Context(), operation, start, nil)
 		rw.Header().Set(HeaderSpegelCheckedUpstream, "true")
 		rw.Header().Set(oci.HeaderDockerDigest, dist.Digest.String())
 		for _, header := range []string{httpx.HeaderContentType, httpx.HeaderContentLength} {
@@ -179,13 +202,13 @@ func (r *Registry) handleUpstreamHead(rw httpx.ResponseWriter, req *http.Request
 		}
 		rw.WriteHeader(http.StatusOK)
 	case http.StatusNotFound:
-		r.observeUpstreamWait(operation, start, errdefs.ErrNotFound)
+		r.observeUpstreamWait(req.Context(), operation, start, errdefs.ErrNotFound)
 		rw.Header().Set(HeaderSpegelCheckedUpstream, "true")
 		rw.WriteHeader(http.StatusNotFound)
 	default:
 		err = httpx.CheckResponseStatus(resp, http.StatusOK, http.StatusNotFound)
-		r.observeUpstreamWait(operation, start, err)
-		r.writeUpstreamError(rw, err)
+		r.observeUpstreamWait(req.Context(), operation, start, err)
+		r.writeUpstreamError(req.Context(), rw, err)
 	}
 }
 
@@ -199,13 +222,13 @@ func (r *Registry) finishBlobUpload(rw httpx.ResponseWriter, req *http.Request, 
 		ctx := req.Context()
 		info, err := cs.Info(ctx, dist.Digest)
 		if err != nil {
-			r.writePushError(rw, err)
+			r.writePushError(ctx, rw, err)
 			return
 		}
 		desc := ocispec.Descriptor{Digest: dist.Digest, Size: info.Size, MediaType: ocispec.MediaTypeImageLayer}
 		ref := fmt.Sprintf("%s/%s@%s", dist.Registry, dist.Repository, dist.Digest)
 		if err = r.pushDescriptor(ctx, req, ref, desc, cs, "blob_commit"); err != nil {
-			r.writeUpstreamError(rw, err)
+			r.writeUpstreamError(req.Context(), rw, err)
 			return
 		}
 	}
@@ -246,7 +269,7 @@ func (r *Registry) lockManifestPush(ctx context.Context, ref string) (func(), er
 
 func (r *Registry) pushDescriptor(ctx context.Context, req *http.Request, ref string, desc ocispec.Descriptor, cs content.Provider, operation string) (err error) {
 	start := time.Now()
-	defer func() { r.observeUpstreamWait(operation, start, err) }()
+	defer func() { r.observeUpstreamWait(ctx, operation, start, err) }()
 	headers := r.syncUpstreamHeaders(req)
 	resolver := docker.NewResolver(docker.ResolverOptions{Hosts: r.syncRegistryHosts(headers), Headers: headers})
 	pusher, err := resolver.Pusher(ctx, ref)
