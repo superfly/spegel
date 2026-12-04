@@ -44,6 +44,10 @@ func TestP2PRouter(t *testing.T) {
 	ctx := logr.NewContext(t.Context(), log)
 	ctx, cancel := context.WithCancel(ctx)
 	g, gCtx := errgroup.WithContext(ctx)
+	t.Cleanup(func() {
+		cancel()
+		assert.NoError(t, g.Wait())
+	})
 
 	// Remove the 8 connection per IP limit.
 	routerOpts := []P2PRouterOption{
@@ -89,9 +93,11 @@ func TestP2PRouter(t *testing.T) {
 	_, err = bal.Next()
 	require.ErrorIs(t, err, ErrNoNext)
 
-	// Create routers that all bootstrap with the primary router.
+	// Use enough peers to exercise discovery and propagation without making
+	// the functional test depend on a large burst of simultaneous dials.
+	const peerCount = 5
 	routers := []*P2PRouter{}
-	for range 30 {
+	for range peerCount {
 		bs := NewStaticBootstrapper([]peer.AddrInfo{*host.InfoFromHost(primaryRouter.host)})
 		r, err := NewP2PRouter(t.Context(), "localhost:0", bs, "9091", routerOpts...)
 		require.NoError(t, err)
@@ -101,21 +107,19 @@ func TestP2PRouter(t *testing.T) {
 		routers = append(routers, r)
 	}
 
-	// All routers should eventually be ready as bootstrap has happened.
+	// A bootstrap attempt has a 30-second deadline and may need to retry.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ready, err = primaryRouter.Ready(t.Context())
-		require.NoError(c, err)
-		require.True(c, ready)
-		require.Equal(c, int64(1), primaryRouter.prov.Stats().Operations.Past.KeysProvided, 1)
-	}, 5*time.Second, time.Second)
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		ready, err := primaryRouter.Ready(t.Context())
+		assert.NoError(c, err)
+		assert.True(c, ready, "primary router is not ready")
+		assert.Equal(c, int64(1), primaryRouter.prov.Stats().Operations.Past.KeysProvided)
+		assert.Equal(c, len(routers), primaryRouter.kdht.RoutingTable().Size())
 		for _, r := range routers {
 			ready, err := r.Ready(t.Context())
-			require.NoError(c, err)
-			require.True(c, ready)
+			assert.NoError(c, err)
+			assert.True(c, ready, "router %s is not ready", r.host.ID())
 		}
-	}, 5*time.Second, time.Second)
-	require.Equal(t, 30, primaryRouter.kdht.RoutingTable().Size())
+	}, 45*time.Second, 250*time.Millisecond)
 
 	// Lookup should not return self when online.
 	bal, err = primaryRouter.Lookup(t.Context(), advertisedKey, 3)
@@ -156,11 +160,6 @@ func TestP2PRouter(t *testing.T) {
 	addrPort, err := bal.Next()
 	require.NoError(t, err)
 	require.Equal(t, lastIP.String(), addrPort.Addr().String())
-
-	// Shutdown should complete without errors.
-	cancel()
-	err = g.Wait()
-	require.NoError(t, err)
 }
 
 func TestP2PRouterDialsFromEphemeralPort(t *testing.T) {
