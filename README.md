@@ -24,6 +24,25 @@ Spegel is for you if you are looking to do any of the following.
 
 Read the [getting started](https://spegel.dev/docs/getting-started/) guide to deploy Spegel.
 
+### Upstream push
+
+When `PUSH=true` and `PUSH_UPSTREAM=true`, set `PUSH_UPSTREAM_REGISTRIES` (or
+`--push-upstream-registries`) to a JSON array. Each entry names an exact registry
+host, including its port when applicable, and provides its Basic auth credentials.
+Omit both credential fields for an anonymous upstream.
+
+```json
+[
+  {"host": "registry.example.com", "username": "spegel", "password": "<from secret>"},
+  {"host": "registry.example.net", "username": "spegel", "password": "<from secret>"}
+]
+```
+
+Synchronous pushes and upstream digest checks require a single configured
+`ns` value. Each operation uses HTTPS and stays on the selected origin, including
+redirects, token requests, and upload continuation URLs. Spegel ignores
+`Authorization` in `PUSH_UPSTREAM_HEADERS`.
+
 ## Contributing
 
 Read [contribution guidelines](./CONTRIBUTING.md) for instructions on how to build and test Spegel.

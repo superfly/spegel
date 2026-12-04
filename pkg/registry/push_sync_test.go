@@ -43,6 +43,114 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
+func TestUpstreamRegistrySelection(t *testing.T) {
+	t.Parallel()
+	const firstHost = "registry.fly.io"
+	const secondHost = "registry2.fly.io"
+	for _, tc := range []struct {
+		name, method, query, host, password string
+		status                              int
+	}{
+		{name: "first registry", method: http.MethodHead, query: "ns=" + firstHost, host: firstHost, password: "first", status: http.StatusOK},
+		{name: "second registry", method: http.MethodHead, query: "ns=" + secondHost, host: secondHost, password: "second", status: http.StatusOK},
+		{name: "unknown HEAD namespace", method: http.MethodHead, query: "ns=unconfigured.invalid", status: http.StatusForbidden},
+		{name: "unknown push namespace", method: http.MethodPost, query: "ns=unconfigured.invalid", status: http.StatusForbidden},
+		{name: "ambiguous namespace", method: http.MethodHead, query: "ns=" + firstHost + "&ns=" + secondHost, status: http.StatusBadRequest},
+		{name: "missing push namespace", method: http.MethodPost, status: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				assert.Equal(t, tc.host, req.URL.Host)
+				assert.Equal(t, "https", req.URL.Scheme)
+				user, password, ok := req.BasicAuth()
+				assert.True(t, ok)
+				assert.Equal(t, "service", user)
+				assert.Equal(t, tc.password, password)
+				return &http.Response{StatusCode: http.StatusOK, Request: req, Body: http.NoBody}, nil
+			})
+			reg, err := NewRegistry(nil, nil, WithUpstreamTransport(transport), WithPushConfig(PushConfig{
+				Enabled: true, Upstream: true,
+				UpstreamRegistries: `[{"host":"registry.fly.io","username":"service","password":"first"},{"host":"registry2.fly.io","username":"service","password":"second"}]`,
+			}))
+			require.NoError(t, err)
+			path := "/v2/example/blobs/" + digest.FromString("layer").String()
+			if tc.method == http.MethodPost {
+				path = "/v2/example/blobs/uploads/"
+			}
+			ctx := context.WithValue(t.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.IPv6loopback, Port: 5000})
+			req := httptest.NewRequestWithContext(ctx, tc.method, path+"?"+tc.query, nil)
+			req.RemoteAddr = "[::1]:1234"
+			req.Header.Set(HeaderSpegelPreferUpstream, "true")
+			rec := httptest.NewRecorder()
+			reg.Handler(logr.Discard()).ServeHTTP(rec, req)
+			require.Equal(t, tc.status, rec.Code)
+			if tc.host == "" {
+				assert.Zero(t, calls)
+			} else {
+				assert.Equal(t, 1, calls)
+			}
+		})
+	}
+}
+
+func TestUpstreamRedirectStaysOnSelectedOrigin(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		location string
+		allowed  bool
+	}{
+		{location: "/v2/redirected", allowed: true},
+		{location: "https://registry2.fly.io/v2/redirected"},
+		{location: "https://registry.fly.io:8443/v2/redirected"},
+		{location: "http://registry.fly.io/v2/redirected"},
+	} {
+		t.Run(tc.location, func(t *testing.T) {
+			t.Parallel()
+			var calls int
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return &http.Response{
+						StatusCode: http.StatusTemporaryRedirect,
+						Header:     http.Header{"Location": {tc.location}},
+						Request:    req,
+						Body:       http.NoBody,
+					}, nil
+				}
+				assert.Equal(t, "registry.fly.io", req.URL.Host)
+				assert.Equal(t, "https", req.URL.Scheme)
+				user, password, ok := req.BasicAuth()
+				assert.True(t, ok)
+				assert.Equal(t, "service", user)
+				assert.Equal(t, "first", password)
+				return &http.Response{StatusCode: http.StatusOK, Request: req, Body: http.NoBody}, nil
+			})
+			reg, err := NewRegistry(nil, nil, WithUpstreamTransport(transport), WithPushConfig(PushConfig{
+				Enabled: true, Upstream: true,
+				UpstreamRegistries: `[{"host":"registry.fly.io","username":"service","password":"first"},{"host":"registry2.fly.io","username":"service","password":"second"}]`,
+			}))
+			require.NoError(t, err)
+			dist := oci.DistributionPath{
+				Kind:      oci.DistributionKindBlob,
+				Reference: oci.Reference{Registry: "registry.fly.io", Repository: "example", Digest: digest.FromString("layer")},
+			}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodHead, "/", nil)
+			resp, err := reg.upstreamHead(req, dist)
+			if tc.allowed {
+				require.NoError(t, err)
+				resp.Body.Close()
+				assert.Equal(t, 2, calls)
+			} else {
+				require.ErrorContains(t, err, "left the configured HTTPS origin")
+				assert.Equal(t, 1, calls)
+			}
+		})
+	}
+}
+
 func TestSyncDigestHead(t *testing.T) {
 	t.Parallel()
 	data := []byte("in Spegel")
@@ -98,7 +206,10 @@ func TestSyncDigestHead(t *testing.T) {
 				assert.Equal(t, "registry.fly.io", req.URL.Host)
 				assert.Equal(t, path, req.URL.Path)
 				assert.Empty(t, req.URL.RawQuery)
-				assert.Equal(t, "configured", req.Header.Get("Authorization"))
+				user, password, ok := req.BasicAuth()
+				assert.True(t, ok)
+				assert.Equal(t, "flyio-registry", user)
+				assert.Equal(t, "registry-password", password)
 				assert.Empty(t, req.Header.Get(HeaderSpegelPreferUpstream))
 				assert.Equal(t, ocispec.MediaTypeImageIndex, req.Header.Get("Accept"))
 				if tc.cancelRequest {
@@ -116,10 +227,12 @@ func TestSyncDigestHead(t *testing.T) {
 			})
 			reg, err := NewRegistry(mem, nil, WithUpstreamTransport(transport), WithPushConfig(PushConfig{
 				Enabled: true, Upstream: !tc.localOnly, UpstreamMode: tc.mode, SyncTimeout: 500 * time.Millisecond,
-				UpstreamHeaders: map[string]string{"authorization": "configured"},
+				UpstreamHeaders:    map[string]string{"aUtHoRiZaTiOn": "legacy"},
+				UpstreamRegistries: `[{"host":"registry.fly.io","username":"flyio-registry","password":"registry-password"}]`,
 			}))
 			require.NoError(t, err)
 			req := httptest.NewRequestWithContext(ctx, method, path+"?ns=registry.fly.io", nil)
+			req.Header.Set("Authorization", "Bearer incoming")
 			req.Header.Set("Accept", ocispec.MediaTypeImageIndex)
 			if tc.marked {
 				req.Header.Set(HeaderSpegelPreferUpstream, "true")
@@ -152,26 +265,24 @@ func TestSyncDigestHead(t *testing.T) {
 
 func TestUpstreamHeadBearerChallenge(t *testing.T) {
 	t.Parallel()
-	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		assert.Equal(t, "repository:example:pull", req.URL.Query().Get("scope"))
-		assert.Equal(t, "registry", req.URL.Query().Get("service"))
-		assert.Equal(t, "configured", req.Header.Get("X-Registry-Key"))
-		if _, err := io.WriteString(w, `{"token":"read-token"}`); err != nil {
-			t.Errorf("writing token response: %v", err)
-		}
-	}))
-	t.Cleanup(tokens.Close)
 	dist := oci.DistributionPath{
 		Kind:      oci.DistributionKindBlob,
 		Reference: oci.Reference{Repository: "example", Digest: digest.FromString("layer")},
 	}
 	var heads atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/token" {
+			assert.Equal(t, "repository:example:pull", req.URL.Query().Get("scope"))
+			assert.Equal(t, "registry", req.URL.Query().Get("service"))
+			assert.Equal(t, "configured", req.Header.Get("X-Registry-Key"))
+			_, _ = io.WriteString(w, `{"token":"read-token"}`)
+			return
+		}
 		heads.Add(1)
 		assert.Equal(t, http.MethodHead, req.Method)
 		assert.Equal(t, "/v2/example/blobs/"+dist.Digest.String(), req.URL.Path)
 		if req.Header.Get("Authorization") != "Bearer read-token" {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="`+tokens.URL+`",service="registry"`)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+req.Host+`/token",service="registry"`)
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -179,8 +290,11 @@ func TestUpstreamHeadBearerChallenge(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	dist.Registry = server.Listener.Addr().String()
-	reg, err := NewRegistry(nil, nil, WithPushConfig(PushConfig{
-		UpstreamHeaders: map[string]string{"X-Registry-Key": "configured"},
+	reg, err := NewRegistry(nil, nil, WithUpstreamTransport(server.Client().Transport), WithPushConfig(PushConfig{
+		Enabled:            true,
+		Upstream:           true,
+		UpstreamHeaders:    map[string]string{"X-Registry-Key": "configured"},
+		UpstreamRegistries: `[{"host":"` + dist.Registry + `"}]`,
 	}))
 	require.NoError(t, err)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodHead, "/", nil)
@@ -302,6 +416,7 @@ func TestSyncPushCommits(t *testing.T) {
 
 	var blobUploads atomic.Int32
 	var failCommit atomic.Bool
+	var crossOriginUpload atomic.Bool
 	var manifestCommits atomic.Int32
 	router := routing.NewMemoryRouter(map[string][]netip.AddrPort{}, netip.AddrPort{})
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -314,7 +429,11 @@ func TestSyncPushCommits(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		case http.MethodPost:
 			assert.Equal(t, "/v2/example/blobs/uploads/", req.URL.Path)
-			w.Header().Set("Location", "/v2/example/blobs/uploads/upstream")
+			location := "/v2/example/blobs/uploads/upstream"
+			if crossOriginUpload.Load() {
+				location = "https://registry2.fly.io" + location
+			}
+			w.Header().Set("Location", location)
 			w.WriteHeader(http.StatusAccepted)
 		case http.MethodPut:
 			body, err := io.ReadAll(req.Body)
@@ -347,6 +466,10 @@ func TestSyncPushCommits(t *testing.T) {
 	defer cancelPush()
 	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		assert.Equal(t, "registry.fly.io", req.URL.Host)
+		user, password, ok := req.BasicAuth()
+		assert.True(t, ok)
+		assert.Equal(t, "flyio-registry", user)
+		assert.Equal(t, "registry-password", password)
 		if req.Method == http.MethodHead && req.URL.Path == "/v2/example/blobs/"+canceledDigest.String() {
 			cancelPush()
 			return nil, req.Context().Err()
@@ -357,6 +480,7 @@ func TestSyncPushCommits(t *testing.T) {
 	})
 	reg, err := NewRegistry(store, router, WithUpstreamTransport(transport), WithPushConfig(PushConfig{
 		Enabled: true, Upstream: true, UpstreamMode: "sync",
+		UpstreamRegistries: `[{"host":"registry.fly.io","username":"flyio-registry","password":"registry-password"},{"host":"registry2.fly.io"}]`,
 	}))
 	require.NoError(t, err)
 	handler := reg.Handler(logr.Discard())
@@ -491,4 +615,10 @@ func TestSyncPushCommits(t *testing.T) {
 	require.Equal(t, statusClientClosedRequest, resp.Code, resp.Body.String())
 	_, advertised := router.Get(canceledDigest.String())
 	require.True(t, advertised)
+
+	crossOriginUpload.Store(true)
+	crossOriginBlob := []byte("blob with an upload URL on another registry")
+	resp = send(http.MethodPost, "/v2/example/blobs/uploads/?ns=registry.fly.io&digest="+digest.FromBytes(crossOriginBlob).String(), "", crossOriginBlob)
+	require.Equal(t, http.StatusBadGateway, resp.Code, resp.Body.String())
+	require.Equal(t, int32(4), blobUploads.Load())
 }
