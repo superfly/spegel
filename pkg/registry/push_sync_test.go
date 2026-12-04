@@ -275,7 +275,8 @@ func TestUpstreamHeadBearerChallenge(t *testing.T) {
 			assert.Equal(t, "repository:example:pull", req.URL.Query().Get("scope"))
 			assert.Equal(t, "registry", req.URL.Query().Get("service"))
 			assert.Equal(t, "configured", req.Header.Get("X-Registry-Key"))
-			_, _ = io.WriteString(w, `{"token":"read-token"}`)
+			_, err := io.WriteString(w, `{"token":"read-token"}`)
+			assert.NoError(t, err)
 			return
 		}
 		heads.Add(1)
