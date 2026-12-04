@@ -12,7 +12,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
-	manet "github.com/multiformats/go-multiaddr/net"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -64,9 +63,6 @@ func TestP2PRouter(t *testing.T) {
 	ready, err := primaryRouter.Ready(t.Context())
 	require.NoError(t, err)
 	require.False(t, ready)
-	ip6Addrs, ip4Addrs := filterAndSplitAddrs(primaryRouter.host.Addrs())
-	primaryIP, err := manet.ToIP(append(ip6Addrs, ip4Addrs...)[0])
-	require.NoError(t, err)
 
 	// Advertise and Withdraw nil keys should not error.
 	err = primaryRouter.Advertise(t.Context(), nil)
@@ -127,13 +123,13 @@ func TestP2PRouter(t *testing.T) {
 	_, err = bal.Next()
 	require.ErrorIs(t, err, ErrNoNext)
 
-	// Advertised keys should be found.
+	// A provider can be reached on multiple interfaces, and lookup can return any of its addresses.
 	for _, r := range routers {
 		bal, err = r.Lookup(t.Context(), advertisedKey, 3)
 		require.NoError(t, err)
 		addrPort, err := bal.Next()
 		require.NoError(t, err)
-		require.Equal(t, primaryIP.String(), addrPort.Addr().String())
+		require.Contains(t, primaryRouter.LocalAddresses(), addrPort.Addr().String())
 		require.Equal(t, uint16(9091), addrPort.Port())
 
 		bal, err = r.Lookup(t.Context(), "wont find key", 3)
@@ -145,9 +141,6 @@ func TestP2PRouter(t *testing.T) {
 	// Advertise key from another router and lookup.
 	newKey := "new"
 	lastRouter := routers[len(routers)-1]
-	ip6Addrs, ip4Addrs = filterAndSplitAddrs(lastRouter.host.Addrs())
-	lastIP, err := manet.ToIP(append(ip6Addrs, ip4Addrs...)[0])
-	require.NoError(t, err)
 	err = lastRouter.Advertise(t.Context(), []string{newKey})
 	require.NoError(t, err)
 
@@ -159,7 +152,7 @@ func TestP2PRouter(t *testing.T) {
 	require.NoError(t, err)
 	addrPort, err := bal.Next()
 	require.NoError(t, err)
-	require.Equal(t, lastIP.String(), addrPort.Addr().String())
+	require.Contains(t, lastRouter.LocalAddresses(), addrPort.Addr().String())
 }
 
 func TestP2PRouterDialsFromEphemeralPort(t *testing.T) {
