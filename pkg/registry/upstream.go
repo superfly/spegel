@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/remotes/docker"
+	"github.com/go-logr/logr"
 
 	"github.com/spegel-org/spegel/pkg/httpx"
 	"github.com/spegel-org/spegel/pkg/oci"
@@ -92,12 +94,16 @@ func configureUpstreamRegistries(cfg PushConfig, transport http.RoundTripper) (m
 }
 
 func (r *Registry) checkUpstreamNamespace(rw httpx.ResponseWriter, req *http.Request, host string) bool {
+	ctx := req.Context()
+	log := slog.New(logr.ToSlogHandler(logr.FromContextOrDiscard(ctx)))
 	query, err := url.ParseQuery(req.URL.RawQuery)
 	if err != nil || len(query["ns"]) != 1 {
+		log.WarnContext(ctx, "rejected upstream registry namespace", "ns", query["ns"], "reason", "expected exactly one valid ns")
 		rw.WriteError(http.StatusBadRequest, oci.NewDistributionError(oci.ErrCodeNameInvalid, "exactly one upstream registry namespace is required", nil))
 		return false
 	}
 	if _, ok := r.upstreams[host]; !ok {
+		log.WarnContext(ctx, "rejected upstream registry namespace", "ns", host, "reason", errUpstreamRegistryNotConfigured.Error())
 		rw.WriteError(http.StatusForbidden, oci.NewDistributionError(oci.ErrCodeDenied, errUpstreamRegistryNotConfigured.Error(), nil))
 		return false
 	}

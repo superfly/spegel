@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -85,12 +86,24 @@ func TestUpstreamRegistrySelection(t *testing.T) {
 			req.RemoteAddr = "[::1]:1234"
 			req.Header.Set(HeaderSpegelPreferUpstream, "true")
 			rec := httptest.NewRecorder()
-			reg.Handler(logr.Discard()).ServeHTTP(rec, req)
+			var logs bytes.Buffer
+			log := logr.FromSlogHandler(slog.NewJSONHandler(&logs, nil))
+			reg.Handler(log).ServeHTTP(rec, req)
 			require.Equal(t, tc.status, rec.Code)
 			if tc.host == "" {
 				assert.Zero(t, calls)
+				assert.Contains(t, logs.String(), `"level":"WARN","msg":"rejected upstream registry namespace"`)
+				switch tc.status {
+				case http.StatusForbidden:
+					assert.Contains(t, logs.String(), `"ns":"unconfigured.invalid"`)
+				case http.StatusBadRequest:
+					if tc.query != "" {
+						assert.Contains(t, logs.String(), `"ns":["registry.fly.io","registry2.fly.io"]`)
+					}
+				}
 			} else {
 				assert.Equal(t, 1, calls)
+				assert.Empty(t, logs.String())
 			}
 		})
 	}
