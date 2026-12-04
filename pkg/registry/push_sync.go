@@ -3,7 +3,6 @@ package registry
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -80,17 +79,6 @@ func (r *Registry) observeUpstreamWait(ctx context.Context, operation string, st
 	metrics.UpstreamWaitDuration.WithLabelValues(string(r.push.mode()), operation, result).Observe(time.Since(start).Seconds())
 }
 
-func (r *Registry) syncUpstreamHeaders(req *http.Request) http.Header {
-	headers := make(http.Header)
-	if auth := req.Header.Get("Authorization"); auth != "" {
-		headers.Set("Authorization", auth)
-	}
-	for key, value := range r.push.UpstreamHeaders {
-		headers.Set(key, value)
-	}
-	return headers
-}
-
 const statusClientClosedRequest = 499
 
 // The request context distinguishes a client disconnect from a cancellation
@@ -137,13 +125,11 @@ func (r *Registry) writeUpstreamError(ctx context.Context, rw httpx.ResponseWrit
 }
 
 func (r *Registry) upstreamHead(req *http.Request, dist oci.DistributionPath) (*http.Response, error) {
-	headers := r.syncUpstreamHeaders(req)
-	hosts, err := r.syncRegistryHosts(headers)(dist.Registry)
-	if err != nil {
-		return nil, err
+	upstream, ok := r.upstreams[dist.Registry]
+	if !ok {
+		return nil, errUpstreamRegistryNotConfigured
 	}
-	// ConfigureDefaultRegistries returns one canonical host per registry.
-	host := hosts[0]
+	host := upstream.registryHost()
 	u := url.URL{
 		Scheme: host.Scheme, Host: host.Host,
 		Path: path.Join(host.Path, dist.Repository, string(dist.Kind), dist.Digest.String()),
@@ -153,7 +139,7 @@ func (r *Registry) upstreamHead(req *http.Request, dist oci.DistributionPath) (*
 	if err != nil {
 		return nil, err
 	}
-	upstreamReq.Header = headers.Clone()
+	upstreamReq.Header = upstream.headers.Clone()
 	if upstreamReq.Header.Get("Accept") == "" {
 		for _, value := range req.Header.Values("Accept") {
 			upstreamReq.Header.Add("Accept", value)
@@ -226,8 +212,7 @@ func (r *Registry) finishBlobUpload(rw httpx.ResponseWriter, req *http.Request, 
 			return
 		}
 		desc := ocispec.Descriptor{Digest: dist.Digest, Size: info.Size, MediaType: ocispec.MediaTypeImageLayer}
-		ref := fmt.Sprintf("%s/%s@%s", dist.Registry, dist.Repository, dist.Digest)
-		if err = r.pushDescriptor(ctx, req, ref, desc, cs, "blob_commit"); err != nil {
+		if err = r.pushDescriptor(ctx, dist, desc, cs, "blob_commit"); err != nil {
 			r.writeUpstreamError(req.Context(), rw, err)
 			return
 		}
@@ -267,24 +252,26 @@ func (r *Registry) lockManifestPush(ctx context.Context, ref string) (func(), er
 	return nil, ctx.Err()
 }
 
-func (r *Registry) pushDescriptor(ctx context.Context, req *http.Request, ref string, desc ocispec.Descriptor, cs content.Provider, operation string) (err error) {
+func (r *Registry) pushDescriptor(ctx context.Context, dist oci.DistributionPath, desc ocispec.Descriptor, cs content.Provider, operation string) (err error) {
 	start := time.Now()
 	defer func() { r.observeUpstreamWait(ctx, operation, start, err) }()
-	headers := r.syncUpstreamHeaders(req)
-	resolver := docker.NewResolver(docker.ResolverOptions{Hosts: r.syncRegistryHosts(headers), Headers: headers})
-	pusher, err := resolver.Pusher(ctx, ref)
+	upstream, ok := r.upstreams[dist.Registry]
+	if !ok {
+		return errUpstreamRegistryNotConfigured
+	}
+	resolver := docker.NewResolver(docker.ResolverOptions{
+		Hosts: func(host string) ([]docker.RegistryHost, error) {
+			if host != dist.Registry {
+				return nil, errUpstreamRegistryNotConfigured
+			}
+			return []docker.RegistryHost{upstream.registryHost()}, nil
+		},
+		Headers: upstream.headers.Clone(),
+	})
+	pusher, err := resolver.Pusher(ctx, dist.Reference.String())
 	if err != nil {
 		return err
 	}
 	_, err = remotes.PushHandler(pusher, cs)(ctx, desc)
 	return err
-}
-
-func (r *Registry) syncRegistryHosts(headers http.Header) docker.RegistryHosts {
-	authorizer := docker.NewDockerAuthorizer(docker.WithAuthClient(r.upstreamClient), docker.WithAuthHeader(headers))
-	return docker.ConfigureDefaultRegistries(
-		docker.WithClient(r.upstreamClient),
-		docker.WithAuthorizer(authorizer),
-		docker.WithPlainHTTP(docker.MatchLocalhost),
-	)
 }

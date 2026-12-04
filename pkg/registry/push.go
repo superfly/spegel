@@ -28,12 +28,13 @@ import (
 )
 
 type PushConfig struct {
-	UpstreamHeaders map[string]string `arg:"--push-upstream-headers,env:PUSH_UPSTREAM_HEADERS" help:"HTTP header overrides for upstream push request."`
-	UpstreamMode    string            `arg:"--push-upstream-mode,env:PUSH_UPSTREAM_MODE" default:"sync" help:"Upstream push mode (sync)."`
-	LeaseDuration   time.Duration     `arg:"--push-lease-duration,env:PUSH_LEASE_DURATION" default:"10m" help:"Temporary lease duration for pushed images."`
-	SyncTimeout     time.Duration     `arg:"--push-upstream-sync-timeout,env:PUSH_UPSTREAM_SYNC_TIMEOUT" default:"590s" help:"Total deadline for each synchronous upload commit or upstream digest check."`
-	Enabled         bool              `arg:"--push,env:PUSH" default:"false" help:"When true handles push endpoints by writing to the Containerd content and image store."`
-	Upstream        bool              `arg:"--push-upstream,env:PUSH_UPSTREAM" default:"false" help:"When true pushes uploaded images to the upstream registry."`
+	UpstreamHeaders    map[string]string `arg:"--push-upstream-headers,env:PUSH_UPSTREAM_HEADERS" help:"HTTP header overrides for upstream requests. Authorization is ignored."`
+	UpstreamRegistries string            `arg:"--push-upstream-registries,env:PUSH_UPSTREAM_REGISTRIES" help:"JSON array of upstream registry entries with host, username, and password."`
+	UpstreamMode       string            `arg:"--push-upstream-mode,env:PUSH_UPSTREAM_MODE" default:"sync" help:"Upstream push mode (sync)."`
+	LeaseDuration      time.Duration     `arg:"--push-lease-duration,env:PUSH_LEASE_DURATION" default:"10m" help:"Temporary lease duration for pushed images."`
+	SyncTimeout        time.Duration     `arg:"--push-upstream-sync-timeout,env:PUSH_UPSTREAM_SYNC_TIMEOUT" default:"590s" help:"Total deadline for each synchronous upload commit or upstream digest check."`
+	Enabled            bool              `arg:"--push,env:PUSH" default:"false" help:"When true handles push endpoints by writing to the Containerd content and image store."`
+	Upstream           bool              `arg:"--push-upstream,env:PUSH_UPSTREAM" default:"false" help:"When true pushes uploaded images to the upstream registry."`
 }
 
 type upstreamPushMode string
@@ -171,6 +172,9 @@ func (r *Registry) pushHandler(rw httpx.ResponseWriter, req *http.Request) {
 	dist, err := oci.ParseDistributionPath(req.URL)
 	if err != nil {
 		rw.WriteError(http.StatusNotFound, fmt.Errorf("could not parse path according to OCI distribution spec: %w", err))
+		return
+	}
+	if r.push.mode() == upstreamPushSync && !r.checkUpstreamNamespace(rw, req, dist.Registry) {
 		return
 	}
 
@@ -498,7 +502,7 @@ func (r *Registry) handleManifestPut(rw httpx.ResponseWriter, req *http.Request,
 			return
 		}
 		defer release()
-		if err := r.pushDescriptor(ctx, req, ref, desc, cs, "manifest_put"); err != nil {
+		if err := r.pushDescriptor(ctx, dist, desc, cs, "manifest_put"); err != nil {
 			r.writeUpstreamError(req.Context(), rw, err)
 			return
 		}
