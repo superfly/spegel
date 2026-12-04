@@ -26,9 +26,9 @@ type upstreamRegistryConfig struct {
 }
 
 type upstreamRegistry struct {
-	host    string
 	headers http.Header
 	client  *http.Client
+	host    string
 }
 
 func configureUpstreamRegistries(cfg PushConfig, transport http.RoundTripper) (map[string]upstreamRegistry, error) {
@@ -116,8 +116,8 @@ func (u upstreamRegistry) registryHost() docker.RegistryHost {
 }
 
 type upstreamTransport struct {
-	host      string
 	transport http.RoundTripper
+	host      string
 }
 
 func (t upstreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
