@@ -100,7 +100,7 @@ type Registry struct {
 	ociStore             oci.Store
 	ociClient            *oci.Client
 	router               routing.Router
-	upstreamClient       *http.Client
+	upstreams            map[string]upstreamRegistry
 	activeManifestPushes map[string]chan struct{}
 	username             string
 	password             string
@@ -146,6 +146,10 @@ func NewRegistry(ociStore oci.Store, router routing.Router, opts ...RegistryOpti
 		transport.MaxIdleConnsPerHost = 100
 		cfg.UpstreamTransport = transport
 	}
+	upstreams, err := configureUpstreamRegistries(cfg.Push, cfg.UpstreamTransport)
+	if err != nil {
+		return nil, err
+	}
 
 	bufferPool := &sync.Pool{
 		New: func() any {
@@ -155,7 +159,7 @@ func NewRegistry(ociStore oci.Store, router routing.Router, opts ...RegistryOpti
 	}
 
 	r := &Registry{
-		upstreamClient:       &http.Client{Transport: cfg.UpstreamTransport},
+		upstreams:            upstreams,
 		activeManifestPushes: make(map[string]chan struct{}),
 		push:                 cfg.Push,
 		ociStore:             ociStore,
@@ -260,6 +264,9 @@ func (r *Registry) registryHandler(rw httpx.ResponseWriter, req *http.Request) {
 		req, done := r.pushRequest(rw, req, operation)
 		defer done()
 		if r.push.mode() == upstreamPushSync {
+			if !r.checkUpstreamNamespace(rw, req, dist.Registry) {
+				return
+			}
 			r.handleUpstreamHead(rw, req, dist, operation)
 			return
 		}
