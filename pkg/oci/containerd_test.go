@@ -3,6 +3,7 @@ package oci
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	iofs "io/fs"
 	"maps"
@@ -20,6 +21,7 @@ import (
 	"github.com/containerd/typeurl/v2"
 	"github.com/go-logr/logr"
 	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
@@ -745,9 +747,34 @@ func TestPushedImageUpdate(t *testing.T) {
 	ctx := t.Context()
 	cs, err := local.NewStore(t.TempDir())
 	require.NoError(t, err)
-	manifest := []byte(`{"schemaVersion":2,"manifests":[]}`)
+	config := []byte(`{"architecture":"amd64","os":"linux"}`)
+	configDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageConfig,
+		Digest:    digest.FromBytes(config),
+		Size:      int64(len(config)),
+	}
+	layer := []byte("local layer")
+	layerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayerGzip,
+		Digest:    digest.FromBytes(layer),
+		Size:      int64(len(layer)),
+	}
+	reused := []byte("layer available only upstream")
+	reusedDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayerGzip,
+		Digest:    digest.FromBytes(reused),
+		Size:      int64(len(reused)),
+	}
+	require.NoError(t, content.WriteBlob(ctx, cs, "config", bytes.NewReader(config), configDesc))
+	require.NoError(t, content.WriteBlob(ctx, cs, "local-layer", bytes.NewReader(layer), layerDesc))
+	manifest, err := json.Marshal(ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		Config:    configDesc,
+		Layers:    []ocispec.Descriptor{layerDesc, reusedDesc},
+	})
+	require.NoError(t, err)
 	target := ocispec.Descriptor{
-		MediaType: ocispec.MediaTypeImageIndex,
+		MediaType: ocispec.MediaTypeImageManifest,
 		Digest:    digest.FromBytes(manifest),
 		Size:      int64(len(manifest)),
 	}
@@ -760,8 +787,11 @@ func TestPushedImageUpdate(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, cdc.Close()) })
 
 	c := &Containerd{client: cdc}
-	oldRef := Reference{Registry: "registry.fly.io", Repository: "example", Digest: digest.FromString("old index")}
-	newRef := Reference{Registry: "registry.fly.io", Repository: "example", Digest: target.Digest}
+	oldRef := Reference{Registry: "registry.fly.io", Repository: "example", Digest: digest.FromString("old manifest")}
+	manifestRef := Reference{Registry: "registry.fly.io", Repository: "example", Digest: target.Digest}
+	configRef := Reference{Registry: "registry.fly.io", Repository: "example", Digest: configDesc.Digest}
+	layerRef := Reference{Registry: "registry.fly.io", Repository: "example", Digest: layerDesc.Digest}
+	reusedRef := Reference{Registry: "registry.fly.io", Repository: "example", Digest: reusedDesc.Digest}
 	contentIdx := map[string][]Reference{name: {oldRef}}
 	update, err := typeurl.MarshalAny(&eventtypes.ImageUpdate{Name: name, Labels: image.Labels})
 	require.NoError(t, err)
@@ -769,12 +799,21 @@ func TestPushedImageUpdate(t *testing.T) {
 
 	got, err := c.handleEvent(ctx, envelope, contentIdx)
 	require.NoError(t, err)
-	require.Equal(t, []OCIEvent{{Type: CreateEvent, Reference: newRef}}, got)
-	require.Equal(t, []Reference{newRef}, contentIdx[name])
+	require.Equal(t, []OCIEvent{
+		{Type: CreateEvent, Reference: manifestRef},
+		{Type: CreateEvent, Reference: configRef},
+		{Type: CreateEvent, Reference: layerRef},
+	}, got)
+	require.Equal(t, []Reference{manifestRef, configRef, layerRef}, contentIdx[name])
 
 	got, err = c.handleEvent(ctx, envelope, contentIdx)
 	require.NoError(t, err)
 	require.Empty(t, got)
+
+	require.NoError(t, content.WriteBlob(ctx, cs, "reused-layer", bytes.NewReader(reused), reusedDesc))
+	got, err = c.handleEvent(ctx, envelope, contentIdx)
+	require.NoError(t, err)
+	require.Equal(t, []OCIEvent{{Type: CreateEvent, Reference: reusedRef}}, got)
 
 	c.features = FeatureContentEvent
 	contentIdx[name] = []Reference{oldRef}
