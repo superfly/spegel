@@ -327,6 +327,8 @@ func TestSyncPushCommits(t *testing.T) {
 				assert.Equal(t, dgst, req.URL.Query().Get("digest"))
 				blobUploads.Add(1)
 			} else {
+				_, advertised := router.Get(dgst)
+				assert.True(t, advertised, "manifest %s must be advertised before the upstream PUT", dgst)
 				manifestCommits.Add(1)
 			}
 			if failCommit.Load() {

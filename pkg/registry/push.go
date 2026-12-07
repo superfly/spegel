@@ -485,6 +485,9 @@ func (r *Registry) handleManifestPut(rw httpx.ResponseWriter, req *http.Request,
 		r.writePushError(req.Context(), rw, err)
 		return
 	}
+	// Queue the digest while the upstream write is pending. Tags are advertised
+	// by the image event once the tag mapping exists.
+	r.advertise(context.WithoutCancel(req.Context()), desc.Digest)
 
 	ref := dist.Reference.String()
 	image := images.Image{Name: ref, Target: desc}
@@ -523,7 +526,7 @@ func (r *Registry) handleManifestPut(rw httpx.ResponseWriter, req *http.Request,
 	}
 }
 
-// Advertise committed blobs so peers can discover them before the manifest arrives.
+// Advertise committed content by digest.
 func (r *Registry) advertise(ctx context.Context, dgst digest.Digest) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
