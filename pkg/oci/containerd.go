@@ -508,9 +508,19 @@ func (c *Containerd) handleEvent(ctx context.Context, envelope events.Envelope, 
 }
 
 func (c *Containerd) imageContentReferences(ctx context.Context, img Image, target ocispec.Descriptor) ([]Reference, error) {
+	store := c.client.ContentStore()
+	childrenHandler := images.ChildrenHandler(store)
 	refs := []Reference{}
 	handler := images.HandlerFunc(func(ctx context.Context, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
-		children, err := images.ChildrenHandler(c.client.ContentStore()).Handle(ctx, desc)
+		var children []ocispec.Descriptor
+		var err error
+		if IsManifestsMediatype(desc.MediaType) {
+			children, err = childrenHandler.Handle(ctx, desc)
+		} else {
+			// Walking a manifest yields layer and config descriptors even if
+			// their blobs don't exist locally.
+			_, err = store.Info(ctx, desc.Digest)
+		}
 		if errors.Is(err, errdefs.ErrNotFound) {
 			return nil, nil
 		}
