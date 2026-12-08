@@ -521,12 +521,16 @@ func TestSyncPushCommits(t *testing.T) {
 	resp = send(http.MethodPost, "/v2/example/blobs/uploads/?ns=registry.fly.io", "", nil)
 	require.Equal(t, http.StatusAccepted, resp.Code, resp.Body.String())
 	other := []byte("another blob")
-	resp = send(http.MethodGet, resp.Header().Get("Location"), "", nil)
+	location := resp.Header().Get("Location")
+	require.Equal(t, "/v2/example/blobs/uploads/"+resp.Header().Get("Docker-Upload-UUID"), location)
+	resp = send(http.MethodGet, location+"?ns=registry.fly.io", "", nil)
 	require.Equal(t, http.StatusNoContent, resp.Code, resp.Body.String())
 	commitURL, err := url.Parse(resp.Header().Get("Location"))
 	require.NoError(t, err)
+	require.Empty(t, commitURL.RawQuery)
 	query := commitURL.Query()
 	query.Set("digest", digest.FromBytes(other).String())
+	query.Add("ns", "registry.fly.io")
 	commitURL.RawQuery = query.Encode()
 	// The upload-start RPC can return before containerd releases its writer.
 	lockCtx, cancelLock := context.WithTimeout(t.Context(), 5*time.Second)
@@ -612,7 +616,9 @@ func TestSyncPushCommits(t *testing.T) {
 	}))
 	resp = send(http.MethodPost, "/v2/example/blobs/uploads/?ns=registry.fly.io", "", nil)
 	require.Equal(t, http.StatusAccepted, resp.Code, resp.Body.String())
-	location := resp.Header().Get("Location")
+	location = resp.Header().Get("Location")
+	require.Equal(t, "/v2/example/blobs/uploads/"+resp.Header().Get("Docker-Upload-UUID"), location)
+	location += "?ns=registry.fly.io"
 	half := len(sharedBlob) / 2
 	resp = send(http.MethodPatch, location, "", sharedBlob[:half])
 	require.Equal(t, http.StatusAccepted, resp.Code, resp.Body.String())
