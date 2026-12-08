@@ -8,7 +8,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/url"
 	"strconv"
 	"time"
 
@@ -134,11 +133,7 @@ func withSource(dist oci.DistributionPath) content.Opt {
 }
 
 func uploadStatus(rw httpx.ResponseWriter, dist oci.DistributionPath, offset int64) {
-	location := url.URL{Path: "/v2/" + dist.Repository + "/blobs/uploads/" + dist.Session}
-	if dist.Registry != "" {
-		location.RawQuery = url.Values{"ns": {dist.Registry}}.Encode()
-	}
-	rw.Header().Set("Location", location.String())
+	rw.Header().Set("Location", "/v2/"+dist.Repository+"/blobs/uploads/"+dist.Session)
 	rw.Header().Set("Docker-Upload-UUID", dist.Session)
 	rw.Header().Set("Range", "0-"+strconv.FormatInt(max(0, offset-1), 10))
 	rw.Header().Set(httpx.HeaderContentLength, "0")
